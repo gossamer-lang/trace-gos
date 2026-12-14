@@ -1,0 +1,7 @@
+[project]
+id = "dev.gossamer/trace-parity"
+version = "0.1.0"
+gossamer-version = "^v0.86.0"
+
+[dependencies]
+"github.com/gossamer-lang/trace-gos" = { path = "../.." }

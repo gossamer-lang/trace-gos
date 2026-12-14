@@ -1,0 +1,15 @@
+traceparent shape: 55 chars, starts 00- true, sampled true
+child keeps the trace: true
+child parent is the request: true
+child json: parent true, error true
+request json: name true, method replaced true, escaped true, ok true
+times ordered: true
+recorded: 2
+drained 2, left 0
+"" parses: false
+"00-xyz" parses: false
+"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" parses: false
+"00-00000000000000000000000000000000-00f067aa0ba902b7-01" parses: false
+unsampled flag read: true
+ids: trace 32, span 16, upper case read true
+spans from 8 goroutines: true 8

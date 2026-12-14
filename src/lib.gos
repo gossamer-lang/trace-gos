@@ -1,0 +1,331 @@
+// trace: distributed tracing in the W3C trace-context format.
+//
+// A `Tracer` hands out spans and keeps each one that ends; an ended span
+// exports as OTLP JSON for an OTLP/HTTP collector. A span's `SpanContext`
+// crosses a process boundary as a `traceparent` header, and the side that
+// reads it starts its own spans as children of the caller's.
+//
+//     use trace
+//
+//     fn main() {
+//         let tracer = trace::Tracer::new()
+//         let mut span = tracer.start_span("checkout")
+//         span.set_attribute("user", "alice")
+//         let ended = span.end()
+//         println(ended.to_otlp_json())
+//     }
+use {std::crypto::rand, std::encoding::hex, std::sync::Mutex, std::time}
+
+/// A trace's 128-bit identifier, as 32 lowercase hex digits. The all-zero
+/// value names no trace.
+pub struct TraceId {
+    hex: String
+
+    /// A fresh identifier from the OS random source.
+    pub fn random() -> TraceId { TraceId { hex: random_hex(16) } }
+
+    /// The identifier `text` spells: 32 hex digits, not all zero, in
+    /// either case.
+    pub fn from_hex(text: String) -> Option<TraceId> {
+        match lower_hex_id(text, 32) {
+            Some(hex) => Some(TraceId { hex })
+            None => None
+        }
+    }
+
+    /// The 32 lowercase hex digits.
+    pub fn to_hex(&self) -> String { self.hex }
+}
+
+/// A span's 64-bit identifier, as 16 lowercase hex digits. The all-zero
+/// value names no span.
+pub struct SpanId {
+    hex: String
+
+    /// A fresh identifier from the OS random source.
+    pub fn random() -> SpanId { SpanId { hex: random_hex(8) } }
+
+    /// The identifier `text` spells: 16 hex digits, not all zero, in
+    /// either case.
+    pub fn from_hex(text: String) -> Option<SpanId> {
+        match lower_hex_id(text, 16) {
+            Some(hex) => Some(SpanId { hex })
+            None => None
+        }
+    }
+
+    /// The 16 lowercase hex digits.
+    pub fn to_hex(&self) -> String { self.hex }
+}
+
+/// Where a span sits: its trace, its own identifier, and whether the trace
+/// is sampled. This is what a `traceparent` header carries.
+pub struct SpanContext {
+    pub trace_id: TraceId
+    pub span_id: SpanId
+    pub sampled: bool
+
+    /// The context as a version-00 `traceparent` header value:
+    /// `00-<trace id>-<span id>-<flags>`.
+    pub fn to_traceparent(&self) -> String {
+        let flags = if self.sampled { "01" } else { "00" }
+        f"00-{self.trace_id.to_hex()}-{self.span_id.to_hex()}-{flags}"
+    }
+
+    /// The context a version-00 `traceparent` header value names, or `None`
+    /// for any other version, a malformed field, or an all-zero identifier.
+    pub fn parse_traceparent(text: String) -> Option<SpanContext> {
+        let parts = text.split("-")
+        if parts.len() != 4 || parts[0] != "00" { return None }
+        let Some(flags) = lower_hex(parts[3], 2) else { return None }
+        let Some(trace_id) = TraceId::from_hex(parts[1]) else { return None }
+        let Some(span_id) = SpanId::from_hex(parts[2]) else { return None }
+        let sampled = flags.ends_with("1") || flags.ends_with("3") || flags.ends_with("5") ||
+            flags.ends_with("7") || flags.ends_with("9") || flags.ends_with("b") ||
+            flags.ends_with("d") || flags.ends_with("f")
+        Some(SpanContext { trace_id, span_id, sampled })
+    }
+}
+
+/// How a span ended, as OTLP records it: not set, succeeded, or failed with
+/// a message.
+pub enum SpanStatus {
+    Unset
+    Ok
+    Error(String)
+}
+
+/// A span in progress. Its attributes and status change until `end`
+/// records it with the tracer that started it.
+pub struct Span {
+    name: String
+    context: SpanContext
+    parent: Option<SpanContext>
+    attributes: Vec<(String, String)>
+    status: SpanStatus
+    start_unix_nanos: i64
+    tracer: Tracer
+
+    /// The span's name.
+    pub fn name(&self) -> String { self.name }
+
+    /// The span's context, for a child span or a `traceparent` header.
+    pub fn context(&self) -> SpanContext { self.context }
+
+    /// Sets the attribute `key`, replacing the value it had.
+    pub fn set_attribute(&mut self, key: String, value: String) {
+        for i in 0..self.attributes.len() {
+            let k, _ = self.attributes[i]
+            if k == key {
+                self.attributes[i] = (key, value)
+                return
+            }
+        }
+        self.attributes.push((key, value))
+    }
+
+    /// Sets how the span ended.
+    pub fn set_status(&mut self, status: SpanStatus) { self.status = status }
+
+    /// Ends the span: records it with its tracer and answers the record.
+    pub fn end(self) -> EndedSpan {
+        let ended = EndedSpan {
+            name: self.name
+            context: self.context
+            parent: self.parent
+            attributes: self.attributes
+            status: self.status
+            start_unix_nanos: self.start_unix_nanos
+            end_unix_nanos: unix_nanos()
+        }
+        let mut tracer = self.tracer
+        tracer.record(ended)
+        ended
+    }
+}
+
+/// A span that has ended.
+pub struct EndedSpan {
+    pub name: String
+    pub context: SpanContext
+    pub parent: Option<SpanContext>
+    pub attributes: Vec<(String, String)>
+    pub status: SpanStatus
+    pub start_unix_nanos: i64
+    pub end_unix_nanos: i64
+
+    /// The span as one OTLP/HTTP JSON span object.
+    pub fn to_otlp_json(&self) -> String {
+        let mut out = "{"
+        out += f"\"traceId\":\"{self.context.trace_id.to_hex()}\""
+        out += f",\"spanId\":\"{self.context.span_id.to_hex()}\""
+        if let Some(parent) = self.parent {
+            out += f",\"parentSpanId\":\"{parent.span_id.to_hex()}\""
+        }
+        out += f",\"name\":{json_string(self.name)},\"kind\":1"
+        out += f",\"startTimeUnixNano\":\"{self.start_unix_nanos}\""
+        out += f",\"endTimeUnixNano\":\"{self.end_unix_nanos}\""
+        out += ",\"attributes\":["
+        let mut first = true
+        for (key, value) in self.attributes {
+            if !first { out += "," }
+            first = false
+            out += f"{{\"key\":{json_string(key)},\"value\":{{\"stringValue\":{json_string(value)}}}}}"
+        }
+        out += "],\"status\":"
+        out += match self.status {
+            SpanStatus::Unset => "{\"code\":0}"
+            SpanStatus::Ok => "{\"code\":1}"
+            SpanStatus::Error(message) => f"{{\"code\":2,\"message\":{json_string(message)}}}"
+        }
+        out + "}"
+    }
+}
+
+/// Hands out spans and keeps the ones that end. A `Tracer` is a shared
+/// handle: every copy, and every span it started, records into one list,
+/// from any goroutine.
+pub struct Tracer: Drop {
+    ended: Vec<EndedSpan>
+    lock: Mutex = Mutex::new()
+
+    /// A tracer that has recorded nothing.
+    pub fn new() -> Tracer { Tracer { ended: #[] } }
+
+    /// A span that starts a new trace.
+    pub fn start_span(&self, name: String) -> Span {
+        let context = SpanContext { trace_id: TraceId::random(), span_id: SpanId::random(), sampled: true }
+        self.started(name, context, None)
+    }
+
+    /// A span inside the trace `parent` belongs to, sampled as it is.
+    pub fn start_span_with_parent(&self, name: String, parent: SpanContext) -> Span {
+        let context = SpanContext { trace_id: parent.trace_id, span_id: SpanId::random(), sampled: parent.sampled }
+        self.started(name, context, Some(parent))
+    }
+
+    /// The spans recorded so far, in the order they ended.
+    pub fn ended_spans(&self) -> Vec<EndedSpan> {
+        let _guard = self.lock.lock()
+        self.ended
+    }
+
+    /// The spans recorded so far, leaving none behind.
+    pub fn drain_ended_spans(&mut self) -> Vec<EndedSpan> {
+        let _guard = self.lock.lock()
+        let spans = self.ended
+        self.ended = #[]
+        spans
+    }
+
+    fn started(&self, name: String, context: SpanContext, parent: Option<SpanContext>) -> Span {
+        Span {
+            name
+            context
+            parent
+            attributes: #[]
+            status: SpanStatus::Unset
+            start_unix_nanos: unix_nanos()
+            tracer: *self
+        }
+    }
+
+    fn record(&mut self, span: EndedSpan) {
+        let _guard = self.lock.lock()
+        self.ended.push(span)
+    }
+
+    fn drop(&mut self) {}
+}
+
+fn unix_nanos() -> i64 { time::Time::now().unix_ns }
+
+/// `bytes` random bytes as lowercase hex, never all zero.
+fn random_hex(bytes: i64) -> String {
+    loop {
+        let drawn = match rand::bytes(bytes) {
+            Ok(drawn) => drawn
+            Err(e) => panic(f"trace: the OS random source failed: {e}")
+        }
+        if drawn.any(|b| b != 0) { return hex::encode(drawn) }
+    }
+}
+
+/// `text` in lowercase when it is exactly `digits` hex digits.
+fn lower_hex(text: String, digits: i64) -> Option<String> {
+    if text.byte_len() != digits { return None }
+    for c in text {
+        if !c.is_ascii_hexdigit() { return None }
+    }
+    Some(text.to_lowercase())
+}
+
+/// `text` in lowercase when it is exactly `digits` hex digits, not all zero.
+fn lower_hex_id(text: String, digits: i64) -> Option<String> {
+    let Some(hex) = lower_hex(text, digits) else { return None }
+    if hex.chars().all(|c| c == '0') { return None }
+    Some(hex)
+}
+
+/// `text` as a JSON string literal (RFC 8259).
+fn json_string(text: String) -> String {
+    let mut out = "\""
+    for c in text {
+        out += match c {
+            '"' => "\\\""
+            '\\' => "\\\\"
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '\t' => "\\t"
+            _ => if (c as u32) < 0x20 { f"\\u{(c as u32):04x}" } else { c.to_string() }
+        }
+    }
+    out + "\""
+}
+
+#[cfg(test)]
+mod tests {
+    use std::errors
+
+    use super::{SpanContext, SpanStatus, Tracer}
+
+    #[test]
+    fn traceparent_round_trips_and_refuses_malformed_headers() -> Result<(), errors::Error> {
+        let header = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01"
+        let Some(ctx) = SpanContext::parse_traceparent(header) else {
+            return Err(errors::new("a valid header did not parse"))
+        }
+        assert_eq(ctx.to_traceparent(), header.to_lowercase())
+        assert(ctx.sampled)
+        let unsampled = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+        assert(SpanContext::parse_traceparent(unsampled).is_some_and(|c| !c.sampled))
+        for bad in #["", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+            "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01"
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1"
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"
+            "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01"] {
+            assert(SpanContext::parse_traceparent(bad).is_none(), f"accepted {bad}")
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_span_keeps_its_parent_trace_and_the_tracer_records_it() -> Result<(), errors::Error> {
+        let tracer = Tracer::new()
+        let parent = tracer.start_span("request")
+        let mut child = tracer.start_span_with_parent("query", parent.context())
+        child.set_attribute("db", "orders")
+        child.set_attribute("db", "users")
+        child.set_status(SpanStatus::Error("timeout"))
+        let ended = child.end()
+        assert_eq(ended.context.trace_id.to_hex(), parent.context().trace_id.to_hex())
+        assert_eq(ended.attributes.len(), 1)
+        assert_eq(tracer.ended_spans().len(), 1)
+        let json = ended.to_otlp_json()
+        assert(json.contains("\"parentSpanId\""))
+        assert(json.contains("{\"code\":2,\"message\":\"timeout\"}"))
+        Ok(())
+    }
+}

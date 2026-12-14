@@ -1,0 +1,55 @@
+// The surface of `trace` on every tier. Identifiers are random and times
+// are the clock's, so the transcript reports their shape, never their value.
+use trace
+
+fn main() {
+    let tracer = trace::Tracer::new()
+    let mut request = tracer.start_span("GET /orders")
+    request.set_attribute("http.method", "GET")
+    request.set_attribute("http.method", "HEAD")
+    request.set_attribute("user", "a \"quoted\"\nname")
+    let ctx = request.context()
+    let header = ctx.to_traceparent()
+    println(f"traceparent shape: {header.len()} chars, starts 00- {header.starts_with("00-")}, sampled {header.ends_with("-01")}")
+
+    let incoming = trace::SpanContext::parse_traceparent(header)
+    match incoming {
+        Some(parent) => {
+            let mut child = tracer.start_span_with_parent("query", parent)
+            child.set_status(trace::SpanStatus::Error("deadline exceeded"))
+            let ended = child.end()
+            println(f"child keeps the trace: {ended.context.trace_id.to_hex() == ctx.trace_id.to_hex()}")
+            println(f"child parent is the request: {ended.parent.is_some_and(|p| p.span_id.to_hex() == ctx.span_id.to_hex())}")
+            let json = ended.to_otlp_json()
+            println(f"child json: parent {json.contains("\"parentSpanId\"")}, error {json.contains("{\"code\":2,\"message\":\"deadline exceeded\"}")}")
+        }
+        None => println("the header did not parse")
+    }
+
+    request.set_status(trace::SpanStatus::Ok)
+    let ended = request.end()
+    let json = ended.to_otlp_json()
+    println(f"request json: name {json.contains("\"name\":\"GET /orders\"")}, method replaced {json.contains("\"stringValue\":\"HEAD\"")}, escaped {json.contains("a \\\"quoted\\\"\\nname")}, ok {json.contains("{\"code\":1}")}")
+    println(f"times ordered: {ended.end_unix_nanos >= ended.start_unix_nanos}")
+    println(f"recorded: {tracer.ended_spans().len()}")
+    let mut drained = tracer
+    println(f"drained {drained.drain_ended_spans().len()}, left {tracer.ended_spans().len()}")
+
+    for bad in #["", "00-xyz", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"] {
+        println(f"{bad:?} parses: {trace::SpanContext::parse_traceparent(bad).is_some()}")
+    }
+    let unsampled = trace::SpanContext::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")
+    println(f"unsampled flag read: {unsampled.is_some_and(|c| !c.sampled)}")
+    println(f"ids: trace {trace::TraceId::random().to_hex().len()}, span {trace::SpanId::random().to_hex().len()}, upper case read {trace::SpanId::from_hex("00F067AA0BA902B7").is_some_and(|id| id.to_hex() == "00f067aa0ba902b7")}")
+
+    let shared = trace::Tracer::new()
+    let r = cohort {
+        for i in 0..8 {
+            spawn(|| {
+                let span = shared.start_span(f"worker {i}")
+                let _ = span.end()
+            })
+        }
+    }
+    println(f"spans from 8 goroutines: {r.is_ok()} {shared.ended_spans().len()}")
+}

@@ -1,0 +1,26 @@
+// A request span with a child span, propagated through a `traceparent`
+// header the way it crosses between two services, then exported as the
+// OTLP JSON an OTLP/HTTP collector accepts.
+use trace
+
+fn handle(tracer: trace::Tracer, traceparent: String) {
+    let mut span = match trace::SpanContext::parse_traceparent(traceparent) {
+        Some(parent) => tracer.start_span_with_parent("load cart", parent)
+        None => tracer.start_span("load cart")
+    }
+    span.set_attribute("cart.items", "3")
+    span.set_status(trace::SpanStatus::Ok)
+    let _ = span.end()
+}
+
+fn main() {
+    let tracer = trace::Tracer::new()
+    let mut request = tracer.start_span("GET /cart")
+    request.set_attribute("http.method", "GET")
+    handle(tracer, request.context().to_traceparent())
+    request.set_status(trace::SpanStatus::Ok)
+    let _ = request.end()
+    for span in tracer.ended_spans() {
+        println(span.to_otlp_json())
+    }
+}
